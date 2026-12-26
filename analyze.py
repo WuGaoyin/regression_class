@@ -1,13 +1,16 @@
-"""Fit five L3Pilot intention models on the same Chinese driver sample."""
+"""Fit and validate the five-response L3Pilot regression."""
 from pathlib import Path
 
 import matplotlib
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from scipy.stats import f, t
 from sklearn.model_selection import KFold
 from statsmodels.stats.diagnostic import het_breuschpagan
 from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+from multivariate import fit_multivariate, joint_tests, pairwise_scenarios
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -116,44 +119,49 @@ def design_matrices(raw):
     return outcomes.loc[complete], predictors.loc[complete].astype(float)
 
 
-def fit_ols(y, x):
-    ols = sm.OLS(y, x).fit()
-    robust = ols.get_robustcov_results(cov_type="HC3", use_t=True)
-    ci = robust.conf_int()
-    matrix = x.to_numpy()
+def response_summary(fit, y, x, vif):
+    """Per-response inference from the joint fit and diagonal HC3 block."""
+    task = y.name
+    b = fit.beta[task]
+    cov = fit.hc3.xs(task, level="task").xs(task, axis=1, level="task")
+    se = np.sqrt(np.diag(cov))
+    nu = fit.df_resid
+    crit = t.ppf(0.975, nu)
     coefficients = pd.DataFrame({
-        "term": x.columns,
-        "coefficient": ols.params.to_numpy(),
-        "hc3_se": robust.bse,
-        "hc3_t": robust.tvalues,
-        "hc3_p": robust.pvalues,
-        "hc3_ci_low": ci[:, 0],
-        "hc3_ci_high": ci[:, 1],
-        "vif": [np.nan] + [variance_inflation_factor(matrix, i) for i in range(1, x.shape[1])],
+        "term": x.columns, "coefficient": b.to_numpy(), "hc3_se": se,
+        "hc3_t": b.to_numpy()/se, "hc3_p": 2*t.sf(np.abs(b/se), nu),
+        "hc3_ci_low": b.to_numpy()-crit*se, "hc3_ci_high": b.to_numpy()+crit*se,
+        "vif": vif,
     })
+    e = fit.residuals[task]
+    n, k = len(y), len(b)-1
+    rss = e @ e
+    tss = ((y-y.mean())**2).sum()
+    classical_f = ((tss-rss)/k)/(rss/nu)
+    slopes = b.drop("const")
+    vcov = cov.loc[slopes.index, slopes.index]
+    hc3_f = float(slopes @ np.linalg.solve(vcov, slopes))/k
     stats = {
-        "n": int(ols.nobs),
-        "df_model": int(ols.df_model),
-        "df_resid": int(ols.df_resid),
-        "r2": ols.rsquared,
-        "adj_r2": ols.rsquared_adj,
-        "f": ols.fvalue,
-        "f_p": ols.f_pvalue,
-        "hc3_f": robust.fvalue,
-        "hc3_f_p": robust.f_pvalue,
-        "bp_p": het_breuschpagan(ols.resid, x)[1],
+        "n": n, "df_model": k, "df_resid": nu, "r2": 1-rss/tss,
+        "adj_r2": 1-(rss/nu)/(tss/(n-1)),
+        "f": classical_f, "f_p": f.sf(classical_f, k, nu),
+        "hc3_f": hc3_f, "hc3_f_p": f.sf(hc3_f, k, nu),
+        "bp_p": het_breuschpagan(e, x, robust=True)[1],
     }
-    return ols, stats, coefficients
+    return stats, coefficients
 
 
 def out_of_fold(y, x, folds):
-    prediction = np.empty(len(y))
-    baseline = np.empty(len(y))
+    """Split by respondent and predict every response from a single matrix fit."""
+    prediction = np.empty(y.shape)
+    baseline = np.empty(y.shape)
     for train, test in folds:
         y_train = y.iloc[train]
-        baseline[test] = y_train.mean()
-        ols = sm.OLS(y_train, x.iloc[train]).fit()
-        prediction[test] = ols.predict(x.iloc[test])
+        baseline[test] = y_train.mean(axis=0)
+        beta, _, rank, _ = np.linalg.lstsq(x.iloc[train], y_train, rcond=None)
+        if rank != x.shape[1]:
+            raise ValueError("Training fold has a rank-deficient design.")
+        prediction[test] = x.iloc[test].to_numpy() @ beta
     return prediction, baseline
 
 
@@ -172,7 +180,7 @@ def prediction_metrics(y, prediction, baseline):
     }
 
 
-def plot_diagnostics(task, label, y, ols, prediction):
+def plot_diagnostics(task, label, y, residual, prediction):
     opinions = pd.DataFrame({
         "quintile": pd.qcut(prediction, 5, labels=range(1, 6)),
         "observed": y.to_numpy(),
@@ -186,7 +194,7 @@ def plot_diagnostics(task, label, y, ols, prediction):
 
     fig, axes = plt.subplots(1, 2, figsize=(9, 3.9), constrained_layout=True)
     fig.suptitle(f"{label} use intention")
-    axes[0].scatter(ols.fittedvalues, ols.resid, s=10, alpha=0.28, color="#245786")
+    axes[0].scatter(y - residual, residual, s=10, alpha=0.28, color="#245786")
     axes[0].axhline(0, color="0.4", linewidth=1)
     axes[0].set(xlabel="In-sample fitted score", ylabel="Residual", title="OLS residuals")
     axes[1].plot(range(1, 6), summary["observed_mean"], "o-", label="Observed")
@@ -198,6 +206,28 @@ def plot_diagnostics(task, label, y, ols, prediction):
     plt.close(fig)
 
 
+def plot_correlations(y, residuals):
+    """Show paired ratings and fitted residuals on a single color scale."""
+    labels = [SCENARIOS[c][2] if c in SCENARIOS else "Overall L3" for c in y]
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4.65), constrained_layout=True)
+    for ax, values, title in zip(axes, (y, residuals), ("Observed ratings", "OLS residuals")):
+        corr = values.corr().to_numpy()
+        # Exclude the unit diagonal so that the off-diagonal range is readable.
+        np.fill_diagonal(corr, np.nan)
+        ax.imshow(corr, cmap="Blues", vmin=0, vmax=0.72)
+        ax.set(xticks=range(len(labels)), yticks=range(len(labels)), title=title)
+        ax.set_xticklabels(labels, rotation=30, ha="right")
+        ax.set_yticklabels(labels)
+        ax.tick_params(length=0, pad=6)
+        for (i, j), r in np.ndenumerate(corr):
+            ax.text(j, i, "–" if i == j else f"{r:.3f}", ha="center", va="center",
+                    color="white" if r >= 0.45 else "#12334a")
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+    fig.savefig(OUT / "correlations.png", dpi=170)
+    plt.close(fig)
+
+
 def main():
     raw = read_drivers()
     outcomes, predictors = design_matrices(raw)
@@ -205,11 +235,34 @@ def main():
     folds = list(KFold(n_splits=5, shuffle=True, random_state=42).split(outcomes))
     OUT.mkdir(exist_ok=True)
     print(f"Adult licensed drivers: {len(raw)}. Shared complete cases: {len(outcomes)}.")
+    fit = fit_multivariate(outcomes, x)
+    terms = list(predictors.columns)
+    scenarios = list(SCENARIOS)
+    global_tests, term_tests = joint_tests(fit, terms, scenarios)
+    pairs = pairwise_scenarios(fit, terms, scenarios)
+    pred, baseline = out_of_fold(outcomes, x, folds)
+    fit.beta.to_csv(OUT / "beta_matrix.csv", index_label="term")
+    fit.hc3.to_csv(OUT / "hc3_covariance.csv")
+    outcomes.corr().to_csv(OUT / "response_correlation.csv")
+    fit.residuals.corr().to_csv(OUT / "residual_correlation.csv")
+    (fit.residuals.T @ fit.residuals / fit.df_resid).to_csv(OUT / "residual_covariance.csv")
+    global_tests.to_csv(OUT / "joint_tests.csv", index=False)
+    term_tests.to_csv(OUT / "term_tests.csv", index=False)
+    pairs.to_csv(OUT / "scenario_contrasts.csv", index=False)
+    plot_correlations(outcomes, fit.residuals)
+    print(global_tests.to_string(index=False))
+
+    # Sensitivity analysis: adjust for survey stream but test only the original slopes.
+    augmented = x.assign(stream2=raw.loc[x.index, "qstream"] - 1)
+    adjusted = fit_multivariate(outcomes, augmented)
+    stream_tests, _ = joint_tests(adjusted, terms, scenarios)
+    stream_tests.to_csv(OUT / "stream_joint_tests.csv", index=False)
+
+    vif = [np.nan] + [variance_inflation_factor(x.values, i) for i in range(1, x.shape[1])]
     metrics, coefficients = [], []
-    for task, y in outcomes.items():
-        ols, stats, coef = fit_ols(y, x)
-        prediction, baseline = out_of_fold(y, x, folds)
-        error_stats = prediction_metrics(y, prediction, baseline)
+    for j, (task, y) in enumerate(outcomes.items()):
+        stats, coef = response_summary(fit, y, x, vif)
+        error_stats = prediction_metrics(y, pred[:, j], baseline[:, j])
         metrics.append({
             "task": task, **stats, **error_stats, "score_mean": y.mean(),
             "rmse_reduction": 1 - error_stats["cv_rmse"] / error_stats["cv_baseline_rmse"],
@@ -217,12 +270,12 @@ def main():
         })
         coefficients.append(coef.assign(task=task))
         label = SCENARIOS[task][2] if task in SCENARIOS else "Overall L3"
-        plot_diagnostics(task, label, y, ols, prediction)
+        plot_diagnostics(task, label, y, fit.residuals[task], pred[:, j])
 
     results = pd.DataFrame(metrics)
     results.to_csv(OUT / "metrics.csv", index=False)
     pd.concat(coefficients, ignore_index=True).to_csv(OUT / "coefficients.csv", index=False)
-    print(results[["task", "n", "adj_r2", "f", "hc3_f_p", "cv_r2_train_mean",
+    print(results[["task", "n", "adj_r2", "hc3_f", "hc3_f_p", "cv_r2_train_mean",
                    "cv_rmse", "cv_baseline_rmse"]].to_string(index=False))
 
 
